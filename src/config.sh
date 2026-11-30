@@ -195,6 +195,9 @@ config_load() {
   config_enum DRY_RUN false true false
   config_enum RUN_ONCE false true false
   config_enum ALLOW_EMPTY_SOURCE_MIRROR false true false
+  config_enum SYNC_TRIGGER interval interval mqtt
+  config_uint BAMBU_MQTT_PORT 8883 1 65535
+  config_uint SYNC_DELAY_AFTER_PRINT 60 0 86400
   config_uint SYNC_INTERVAL 300 1 999999999
   config_uint STABILITY_CHECK_INTERVAL 30 1 3600
   config_uint MAX_DELETE_COUNT 10 0 999999999

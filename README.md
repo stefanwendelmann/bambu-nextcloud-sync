@@ -4,7 +4,7 @@ Copies the `.3mf` project files from a Bambu Lab printer into a folder of your N
 
 The container connects to the printer's local storage (implicit FTPS, port 990), waits until a file is completely written, downloads it, and uploads it to Nextcloud through WebDAV using [rclone](https://rclone.org/). The printer is only ever listed and read. Nothing on it is changed, moved or deleted.
 
-> **Status:** early release. Every change is tested automatically against a stand-in for the printer and a real Nextcloud server (see [Validation status](#validation-status)). A run against a physical printer has not been recorded yet. This is an independent community project, not affiliated with Bambu Lab or Nextcloud.
+> **Status:** early release. Every change is tested automatically against a stand-in for the printer and a real Nextcloud server (see [Validation status](#validation-status)). The interval-based sync has also been tested with a physical P2S. This is an independent community project, not affiliated with Bambu Lab or Nextcloud.
 
 ## What it does
 
@@ -75,6 +75,9 @@ All settings are environment variables, normally set in `.env`.
 | `CONFLICT_MODE` | `version` | What happens when the target file exists with different content, see below |
 | `SYNC_INTERVAL` | `300` | Seconds between sync runs |
 | `STABILITY_CHECK_INTERVAL` | `30` | Seconds between the two listings that must agree before a file is transferred |
+| `SYNC_TRIGGER` | `interval` | `interval`: regular runs only; `mqtt`: also run after a print finishes |
+| `BAMBU_MQTT_PORT` | `8883` | Printer MQTT TLS port |
+| `SYNC_DELAY_AFTER_PRINT` | `60` | Seconds to wait after a print ends; `0` to `86400` |
 | `DRY_RUN` | `false` | Report what would be transferred; change nothing |
 | `RUN_ONCE` | `false` | Run one cycle and exit. Exit code `0` means no errors |
 | `LOG_LEVEL` | `info` | `error`, `warn`, `info` or `debug` |
@@ -88,6 +91,23 @@ Check a configuration without connecting anywhere:
 ```sh
 docker compose run --rm bambu-nextcloud-sync --check-config
 ```
+
+### Optional: sync after a print finishes
+
+For example, set these values in `.env`:
+
+```dotenv
+SYNC_TRIGGER=mqtt
+SYNC_INTERVAL=21600
+SYNC_DELAY_AFTER_PRINT=60
+STABILITY_CHECK_INTERVAL=30
+```
+
+The service subscribes directly to the printer's MQTT status using TLS 1.2 and the LAN access code. No separate MQTT broker or serial number is required, and no printer commands are sent. A transition from an active print state to `FINISH` or `FAILED` starts a normal sync after `SYNC_DELAY_AFTER_PRINT`. The first status after startup or reconnection does not itself trigger a sync.
+
+The interval remains a fallback. Scheduled runs are skipped while a known print is active or paused; a sync already in progress is not interrupted. At startup the service waits up to ten seconds for a printer state. When MQTT is unavailable or the state is unknown, it logs the fallback and continues on the interval. Reconnection attempts use increasing delays. An event received during a sync is coalesced into one subsequent run. `RUN_ONCE=true` still runs exactly one immediate cycle without MQTT.
+
+`STABILITY_CHECK_INTERVAL` still controls the second source listing within each cycle. Reducing FTPS requests may help limit connections, but it is not proven to fix a printer's unresponsive FTP service.
 
 ### When the file already exists in Nextcloud
 
@@ -116,7 +136,7 @@ If anything fails, the staged copy is kept and the next cycle continues where it
 
 Bambu Lab printers encrypt the connection with a self-signed certificate that does not match their address, so it cannot be verified the usual way. By default the service therefore refuses to connect and tells you so. Setting `BAMBU_TLS_INSECURE=true` accepts the printer's certificate without verification.
 
-This applies to the printer connection only. The connection to Nextcloud is always verified. Use it on a network you trust, and never expose the printer's FTPS port to the internet. Pinning the printer certificate is not available yet.
+This applies to the printer's FTPS and MQTT connections only. The connection to Nextcloud is always verified. Use it on a network you trust, and never expose the printer's FTPS or MQTT ports to the internet. Pinning the printer certificate is not available yet.
 
 ## Known limitations
 
@@ -135,6 +155,7 @@ This applies to the printer connection only. The connection to Nextcloud is alwa
 | `config_invalid` | The message names the variable and the problem. Fix `.env`, then `docker compose up -d`. |
 | `printer_certificate_untrusted` | Set `BAMBU_TLS_INSECURE=true`, see [Printer certificate](#printer-certificate). |
 | `source_listing_failed` | Printer off or unreachable, wrong address, or wrong access code. The details follow in the same line. Nothing was changed; the next cycle retries. |
+| `mqtt_error`, `mqtt_disconnected`, `mqtt_state_unavailable`, `mqtt_state_unknown` | Check port `8883`, the access code and printer TLS setting. The interval fallback remains active. A missed state transition is not replayed. |
 | `destination_check_failed`, `upload_failed` | Nextcloud unreachable, wrong URL, user or app password, or no write permission for the folder. |
 | `version_guard_blocked` | Enable the **Versions** app in Nextcloud, or choose `CONFLICT_MODE=overwrite` or `skip`. |
 | `source_file_not_stable` | Normal while a file is being written. It is picked up once it stops changing. |
@@ -147,9 +168,9 @@ This applies to the printer connection only. The connection to Nextcloud is alwa
 Run on every change, on amd64 (unit tests also on arm64):
 
 - Unit tests of configuration validation, logging, state handling and file selection.
-- End-to-end tests against **vsftpd** configured like the printer (implicit FTPS on port 990, self-signed certificate, mandatory TLS session reuse, read-only) and a **real Nextcloud 35** server: first sync, unchanged repeat, lost and damaged state, a file that is still growing, all three conflict modes including Nextcloud versions for small and chunked uploads, recursive scan, printer or Nextcloud unavailable, stop signal, and a check that no modifying FTP command is ever sent.
+- End-to-end tests against **vsftpd** configured like the printer (implicit FTPS on port 990, self-signed certificate, mandatory TLS session reuse, read-only), a TLS-enabled Mosquitto MQTT broker and a **real Nextcloud 35** server: first sync, unchanged repeat, lost and damaged state, a file that is still growing, all three conflict modes including Nextcloud versions for small and chunked uploads, recursive scan, printer or Nextcloud unavailable, MQTT print-finished trigger, stop signal, and a check that no modifying FTP command is ever sent.
 
-Not covered by automated tests: a physical printer, `NEXTCLOUD_CA_CERT_FILE`, and Nextcloud versions other than the one in `tests/integration/compose.yaml`.
+Not covered by automated tests: MQTT-triggered sync with a physical printer, `NEXTCLOUD_CA_CERT_FILE`, and Nextcloud versions other than the one in `tests/integration/compose.yaml`.
 
 Before you rely on it, do one dry run and one real run against a test folder.
 

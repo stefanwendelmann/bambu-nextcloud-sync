@@ -18,10 +18,13 @@ APP_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 . "$APP_DIR/remote.sh"
 # shellcheck source=src/sync.sh
 . "$APP_DIR/sync.sh"
+# shellcheck source=src/mqtt_scheduler.sh
+. "$APP_DIR/mqtt_scheduler.sh"
 
 RUNTIME_DIR=
 
 cleanup() {
+  mqtt_stop_listener
   [ -z "$RUNTIME_DIR" ] || rm -rf "$RUNTIME_DIR"
 }
 
@@ -60,6 +63,11 @@ main() {
     "hint=the app password is sent unencrypted; use https:// outside a private container network"
   [ "$DRY_RUN" = false ] || log info dry_run_active "result=nothing is downloaded, uploaded or recorded"
 
+  if [ "$SYNC_TRIGGER" = mqtt ] && [ "$RUN_ONCE" = false ]; then
+    mqtt_run_service
+    log info service_stopped
+    return
+  fi
   while :; do
     run_cycle
     result=$?

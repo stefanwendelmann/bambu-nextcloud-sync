@@ -16,6 +16,8 @@ export SYNC_IMAGE=${SYNC_IMAGE:-bambu-nextcloud-sync:test}
 
 # Throwaway credentials, generated per run and never written to the repository.
 random_hex() { od -An -N"$1" -tx1 /dev/urandom | tr -d ' \n'; }
+COMPOSE_PROJECT_NAME="bambu-nextcloud-sync-integration-$(random_hex 6)"
+export COMPOSE_PROJECT_NAME
 FTP_PASSWORD="code-$(random_hex 6)"
 NC_PASSWORD="Nc-$(random_hex 14)"
 export FTP_PASSWORD NC_PASSWORD
@@ -24,7 +26,7 @@ LOG_DIR=$(mktemp -d)
 FOLDER='3D Druck/Bambu P2S/Projekte'
 NC_FILES=/var/www/html/data/admin/files
 NC_VERSIONS=/var/www/html/data/admin/files_versions
-LOOP_CONTAINER=bambu-nextcloud-sync-integration-loop
+LOOP_CONTAINER="$COMPOSE_PROJECT_NAME-loop"
 UMLAUT='B\303\274gel (v2).3mf' # printf format; expanded to UTF-8 inside the containers
 CHECKS=0
 FAILED=0
@@ -130,17 +132,25 @@ nextcloud_ready() {
   dc exec -T nextcloud php -r 'echo @file_get_contents("http://localhost/status.php");' </dev/null | grep -q '"installed":true'
 }
 printer_ready() { dc exec -T ftps sh -c 'nc -z 127.0.0.1 990' </dev/null; }
+mqtt_ready() { dc exec -T mqtt sh -c 'nc -z 127.0.0.1 8883' </dev/null; }
+mqtt_publish() {
+  dc exec -T -e STATE="$1" mqtt sh -c \
+    'printf "{\"print\":{\"gcode_state\":\"%s\"}}" "$STATE" |
+      mosquitto_pub -h 127.0.0.1 -p 8883 --cafile /tmp/mqtt-cert.pem --insecure \
+        -u bblp -P "$FTP_PASSWORD" -t device/test/report -s' </dev/null >/dev/null
+}
 
 # ------------------------------------------------------------------ environment
 
 section "Starting printer stand-in and Nextcloud"
 dc down -v --remove-orphans >/dev/null 2>&1
-if ! dc up -d --build ftps nextcloud >"$LOG_DIR/up.log" 2>&1; then
+if ! dc up -d --build ftps mqtt nextcloud >"$LOG_DIR/up.log" 2>&1; then
   cat "$LOG_DIR/up.log"
   echo "Could not start the test environment."
   exit 1
 fi
 check "printer stand-in accepts connections" wait_until 20 printer_ready
+check "MQTT stand-in accepts TLS connections" wait_until 20 mqtt_ready
 check "Nextcloud is installed" wait_until 100 nextcloud_ready
 
 printer_put 'plate one.3mf' 'printf model-one'
@@ -322,6 +332,9 @@ check "listing failure is reported" logged 'source_listing_failed'
 expect_eq "Nextcloud files are untouched" "$files_before" "$(cloud_file_count)"
 dc start ftps >/dev/null 2>&1
 check "printer stand-in is back" wait_until 20 printer_ready
+# The MQTT sidecar shares the FTPS network namespace, which changes on restart.
+dc up -d --no-deps --force-recreate mqtt >/dev/null 2>&1
+check "MQTT stand-in rejoins the printer network" wait_until 20 mqtt_ready
 
 # ----------------------------------------------------------------------- service
 
@@ -341,6 +354,70 @@ docker logs "$LOOP_CONTAINER" >"$SYNC_LOG" 2>&1
 check "service stops promptly on SIGTERM (${stop_seconds}s)" [ "$stop_seconds" -lt 10 ]
 check "service reports a clean stop" logged 'service_stopped'
 expect_eq "exit code after SIGTERM" 0 "$(docker inspect -f '{{.State.ExitCode}}' "$LOOP_CONTAINER")"
+
+section "MQTT print-finished trigger"
+docker rm -f "$LOOP_CONTAINER" >/dev/null 2>&1
+sync_run mqtt-once SYNC_TRIGGER=mqtt
+check "RUN_ONCE still runs without an MQTT listener" succeeded
+check_not "RUN_ONCE does not connect to MQTT" logged 'mqtt_connected'
+dc run -d --name "$LOOP_CONTAINER" -e RUN_ONCE=false -e SYNC_TRIGGER=mqtt \
+  -e SYNC_INTERVAL=12 -e SYNC_DELAY_AFTER_PRINT=2 sync >/dev/null 2>&1
+SYNC_LOG="$LOG_DIR/mqtt-loop.log"
+live_logged() {
+  docker logs "$LOOP_CONTAINER" >"$SYNC_LOG" 2>&1
+  logged "$1"
+}
+mqtt_connected() { live_logged 'mqtt_connected'; }
+mqtt_skipped() { live_logged 'sync_skipped_printing'; }
+mqtt_uploaded() { live_logged 'uploaded file="mqtt-trigger.3mf"'; }
+check "MQTT connects with the self-signed certificate opt-in" wait_until 20 mqtt_connected
+check "running status can be published" mqtt_publish RUNNING
+check "startup sync is skipped during printing" wait_until 10 mqtt_skipped
+printer_put 'mqtt-trigger.3mf' 'printf triggered-by-finish'
+check "finish status can be published" mqtt_publish FINISH
+sleep 1
+check_not "no upload before the configured delay" cloud_has 'mqtt-trigger.3mf'
+check "a new file is uploaded after print completion" wait_until 20 mqtt_uploaded
+check "MQTT-triggered upload is identical" same_content 'mqtt-trigger.3mf'
+check "duplicate finish status can be published" mqtt_publish FINISH
+sleep 4
+docker logs "$LOOP_CONTAINER" >"$SYNC_LOG" 2>&1
+expect_eq "one finish transition is logged" 1 "$(log_count ' print_finished ')"
+expect_eq "one file upload is logged" 1 "$(log_count ' uploaded file="mqtt-trigger.3mf"')"
+
+dc stop mqtt >/dev/null 2>&1
+mqtt_disconnected() { live_logged 'mqtt_disconnected'; }
+check "MQTT disconnect is reported" wait_until 15 mqtt_disconnected
+printer_put 'mqtt-offline.3mf' 'printf interval-fallback'
+fallback_uploaded() { live_logged 'uploaded file="mqtt-offline.3mf"'; }
+check "the interval fallback uploads while MQTT is offline" wait_until 20 fallback_uploaded
+check "fallback upload is identical" same_content 'mqtt-offline.3mf'
+dc start mqtt >/dev/null 2>&1
+if wait_until 20 mqtt_ready; then
+  pass "MQTT broker is back"
+else
+  fail "MQTT broker is back"
+  exit 1
+fi
+reconnected() {
+  docker logs "$LOOP_CONTAINER" >"$SYNC_LOG" 2>&1
+  [ "$(log_count ' mqtt_connected')" -ge 2 ]
+}
+check "MQTT reconnects" wait_until 30 reconnected
+check "terminal status after reconnect can be published" mqtt_publish FINISH
+sleep 3
+docker logs "$LOOP_CONTAINER" >"$SYNC_LOG" 2>&1
+expect_eq "initial terminal state after reconnect does not retrigger" 1 "$(log_count ' print_finished ')"
+docker stop -t 25 "$LOOP_CONTAINER" >/dev/null 2>&1
+expect_eq "MQTT service exits cleanly on SIGTERM" 0 "$(docker inspect -f '{{.State.ExitCode}}' "$LOOP_CONTAINER")"
+
+docker rm -f "$LOOP_CONTAINER" >/dev/null 2>&1
+dc run -d --name "$LOOP_CONTAINER" -e RUN_ONCE=false -e SYNC_TRIGGER=mqtt \
+  -e BAMBU_TLS_INSECURE=false -e SYNC_INTERVAL=3600 sync >/dev/null 2>&1
+mqtt_error() { live_logged 'mqtt_error reason="SSLCertVerificationError"'; }
+check "self-signed MQTT certificate is rejected by default" wait_until 15 mqtt_error
+check_not "untrusted MQTT connection is not accepted" live_logged 'mqtt_connected'
+docker stop -t 25 "$LOOP_CONTAINER" >/dev/null 2>&1
 
 section "Same data volume, different destination folder"
 files_before=$(cloud_file_count)

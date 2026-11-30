@@ -17,7 +17,7 @@ jobs:
 
       - name: Lint shell scripts
         # The entry point and the unit tests pull in every module, so each one is checked in context.
-        run: shellcheck src/entrypoint.sh tests/unit/run.sh tests/integration/run.sh tests/integration/ftps/entrypoint.sh
+        run: shellcheck src/entrypoint.sh tests/unit/run.sh tests/integration/run.sh tests/integration/ftps/entrypoint.sh tests/integration/mqtt/entrypoint.sh
 
       - name: Validate the Compose example
         run: |

@@ -76,6 +76,9 @@ expect_eq "default scan mode" root "$(loaded SCAN_MODE)"
 expect_eq "default sync mode" archive "$(loaded SYNC_MODE)"
 expect_eq "default conflict mode" version "$(loaded CONFLICT_MODE)"
 expect_eq "default interval" 300 "$(loaded SYNC_INTERVAL)"
+expect_eq "default sync trigger" interval "$(loaded SYNC_TRIGGER)"
+expect_eq "default MQTT port" 8883 "$(loaded BAMBU_MQTT_PORT)"
+expect_eq "default delay after print" 60 "$(loaded SYNC_DELAY_AFTER_PRINT)"
 expect_eq "default stability interval" 30 "$(loaded STABILITY_CHECK_INTERVAL)"
 expect_eq "default dry run" false "$(loaded DRY_RUN)"
 expect_eq "printer TLS verified by default" false "$(loaded BAMBU_TLS_INSECURE)"
@@ -135,6 +138,10 @@ rejects "boolean spelled differently" DRY_RUN DRY_RUN=yes
 rejects "interval zero" SYNC_INTERVAL SYNC_INTERVAL=0
 rejects "interval negative" SYNC_INTERVAL SYNC_INTERVAL=-5
 rejects "interval not numeric" SYNC_INTERVAL SYNC_INTERVAL=5m
+rejects "unknown trigger" SYNC_TRIGGER SYNC_TRIGGER=event
+rejects "invalid MQTT port" BAMBU_MQTT_PORT BAMBU_MQTT_PORT=65536
+rejects "invalid print delay" SYNC_DELAY_AFTER_PRINT SYNC_DELAY_AFTER_PRINT=86401
+accepts "MQTT trigger and zero delay" SYNC_TRIGGER=mqtt SYNC_DELAY_AFTER_PRINT=0
 rejects "delete percent above 100" MAX_DELETE_PERCENT MAX_DELETE_PERCENT=150
 rejects "missing CA file" NEXTCLOUD_CA_CERT_FILE NEXTCLOUD_CA_CERT_FILE=/nonexistent/ca.pem
 accepts "all conflict modes" CONFLICT_MODE=overwrite
@@ -152,6 +159,73 @@ case "$(check_config SCAN_MODE=deep)" in
 esac
 env -i PATH="$PATH" sh "$APP_DIR/entrypoint.sh" --unknown >/dev/null 2>&1
 expect_eq "unknown argument" 64 "$?"
+
+# -------------------------------------------------------------- MQTT scheduling
+
+# shellcheck source=src/log.sh
+. "$APP_DIR/log.sh"
+# shellcheck source=src/mqtt_scheduler.sh
+. "$APP_DIR/mqtt_scheduler.sh"
+LOG_LEVEL_NUM=-1
+RUNTIME_DIR=$WORK
+printf '%s\n' '{"connected":true,"state":"RUNNING","event_count":2,"event_at":123,"attempt_failed":false}' \
+  >"$RUNTIME_DIR/mqtt-status.json"
+expect_true "MQTT status can be read" mqtt_read_status
+expect_eq "MQTT state from status" RUNNING "$MQTT_STATE"
+expect_eq "MQTT event count from status" 2 "$MQTT_EVENT_COUNT"
+printf '%s\n' '{"connected":true,"state":"bad","event_count":0,"event_at":0,"attempt_failed":false}' \
+  >"$RUNTIME_DIR/mqtt-status.json"
+expect_false "invalid MQTT state rejected" mqtt_read_status
+SYNC_INTERVAL=30
+SYNC_DELAY_AFTER_PRINT=60
+MQTT_CONNECTED=true
+MQTT_STATE=RUNNING
+MQTT_ATTEMPT_FAILED=false
+MQTT_EVENT_COUNT=0
+MQTT_EVENT_AT=0
+MQTT_LAST_EVENT=0
+MQTT_PENDING_AT=
+MQTT_NEXT_INTERVAL=0
+MQTT_STARTUP_DEADLINE=10
+mqtt_schedule_step 0
+expect_eq "startup skips an active print" wait "$MQTT_ACTION"
+expect_eq "skipped cycle moves the interval" 30 "$MQTT_NEXT_INTERVAL"
+MQTT_EVENT_COUNT=1
+MQTT_EVENT_AT=30
+MQTT_STATE=FINISH
+mqtt_schedule_step 30
+expect_eq "finish event delays an interval due at the same time" wait "$MQTT_ACTION"
+mqtt_schedule_step 89
+expect_eq "no sync before the full finish delay" wait "$MQTT_ACTION"
+mqtt_schedule_step 90
+expect_eq "sync starts after the finish delay" sync "$MQTT_ACTION"
+MQTT_NEXT_INTERVAL=120
+mqtt_schedule_step 91
+expect_eq "repeated state does not retrigger" wait "$MQTT_ACTION"
+MQTT_STATE=RUNNING
+mqtt_schedule_step 120
+expect_eq "active print skips a periodic cycle" wait "$MQTT_ACTION"
+MQTT_CONNECTED=false
+mqtt_schedule_step 150
+expect_eq "disconnected MQTT falls back to intervals" sync "$MQTT_ACTION"
+MQTT_STARTUP_DEADLINE=200
+MQTT_ATTEMPT_FAILED=false
+MQTT_STATE=UNKNOWN
+MQTT_NEXT_INTERVAL=160
+mqtt_schedule_step 199
+expect_eq "startup waits for the initial state" wait "$MQTT_ACTION"
+mqtt_schedule_step 200
+expect_eq "unknown initial state eventually falls back" sync "$MQTT_ACTION"
+MQTT_CONNECTED=true
+MQTT_STATE=FINISH
+MQTT_STARTUP_DEADLINE=0
+MQTT_NEXT_INTERVAL=400
+MQTT_EVENT_COUNT=2
+MQTT_EVENT_AT=230
+mqtt_schedule_step 300
+expect_eq "finish event received during a previous sync is not lost" sync "$MQTT_ACTION"
+mqtt_schedule_step 301
+expect_eq "the queued finish event is coalesced" wait "$MQTT_ACTION"
 
 # ---------------------------------------------------------------------- logging
 

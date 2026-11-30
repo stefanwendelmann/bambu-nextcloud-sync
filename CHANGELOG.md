@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 
+- Optional direct MQTT print-finished trigger, with delayed sync, interval fallback and active-print suppression.
 - One-way sync of `.3mf` files from a Bambu Lab printer (implicit FTPS) to a Nextcloud folder (WebDAV), based on rclone.
 - `SCAN_MODE` `root` and `recursive`.
 - Stability check with two source listings before a file is transferred.

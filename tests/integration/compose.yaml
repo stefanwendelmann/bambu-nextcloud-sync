@@ -10,6 +10,14 @@ services:
     environment:
       FTP_PASSWORD: ${FTP_PASSWORD:?}
 
+  mqtt:
+    build: ./mqtt
+    network_mode: service:ftps
+    depends_on:
+      - ftps
+    environment:
+      FTP_PASSWORD: ${FTP_PASSWORD:?}
+
   nextcloud:
     image: nextcloud:35-apache
     environment:
