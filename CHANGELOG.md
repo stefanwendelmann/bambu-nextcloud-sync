@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## Unreleased
 
+### Changed
+
+- The Compose example and image publication use Docker Hub instead of GHCR. Existing installations must update their local Compose file.
+
 ### Added
 
 - Optional direct MQTT print-finished trigger, with delayed sync, interval fallback and active-print suppression.

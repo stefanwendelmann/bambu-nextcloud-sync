@@ -1,6 +1,6 @@
 services:
   bambu-nextcloud-sync:
-    image: ghcr.io/stefanwendelmann/bambu-nextcloud-sync:latest
+    image: stefanwendelmann/bambu-nextcloud-sync:latest
     restart: unless-stopped
     init: true
     env_file: .env
