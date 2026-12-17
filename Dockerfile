@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Official rclone image, pinned by version and multi-arch digest. Dependabot proposes updates.
-FROM rclone/rclone:1.76.0@sha256:7cbeec24a44f206067597c0368be4de90ae19a64d5113c7d1938bd737a81e466 AS base
+FROM rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134 AS base
 RUN apk add --no-cache curl jq python3 py3-paho-mqtt
 COPY src/ /app/
 RUN chmod 0755 /app/*.sh && mkdir -p /data
